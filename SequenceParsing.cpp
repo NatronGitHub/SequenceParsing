@@ -17,6 +17,18 @@
  * along with this.  If not, see <http://www.gnu.org/licenses/gpl-2.0.html>
  * ***** END LICENSE BLOCK ***** */
 
+// On Windows, tinydir lists directories with the wide-character API (FindFirstFileW: UNICODE, before windows.h):
+// the names are UTF-8 in SequenceParsing, and the ANSI API (FindFirstFileA) would read the path and the file names in
+// the ANSI code page, so that a sequence with non-ASCII characters in its directory or file names would not be found.
+#if (defined(_WIN32) || defined(__WIN32__) || defined(WIN32))
+#ifndef UNICODE
+#define UNICODE
+#endif
+#ifndef _UNICODE
+#define _UNICODE
+#endif
+#endif
+
 #include "SequenceParsing.h"
 
 #include <cassert>
@@ -114,13 +126,22 @@ firstCharacterUpper(const string& str)
 }
 
 #if (defined(_WIN32) || defined(__WIN32__) || defined(WIN32))
+// (the Windows API takes int lengths: a longer string, which no path is, converts to an empty one)
 static wstring
 utf8_to_utf16(const string& str)
 {
     wstring native;
 
-    native.resize( MultiByteToWideChar (CP_UTF8, 0, str.data(), str.length(), NULL, 0) );
-    MultiByteToWideChar ( CP_UTF8, 0, str.data(), str.length(), &native[0], (int)native.size() );
+    if ( str.empty() || ( str.size() > static_cast<size_t>(INT_MAX) ) ) {
+        return native;
+    }
+    const int len = static_cast<int>( str.size() );
+    const int n = MultiByteToWideChar(CP_UTF8, 0, str.data(), len, NULL, 0);
+    if (n <= 0) {
+        return native;
+    }
+    native.resize( static_cast<size_t>(n) );
+    MultiByteToWideChar(CP_UTF8, 0, str.data(), len, &native[0], n);
 
     return native;
 }     // utf8_to_utf16
@@ -130,8 +151,16 @@ utf16_to_utf8 (const wstring& str)
 {
     string utf8;
 
-    utf8.resize(WideCharToMultiByte (CP_UTF8, 0, str.data(), str.length(), NULL, 0, NULL, NULL));
-    WideCharToMultiByte (CP_UTF8, 0, str.data(), str.length(), &utf8[0], (int)utf8.size(), NULL, NULL);
+    if ( str.empty() || ( str.size() > static_cast<size_t>(INT_MAX) ) ) {
+        return utf8;
+    }
+    const int len = static_cast<int>( str.size() );
+    const int n = WideCharToMultiByte(CP_UTF8, 0, str.data(), len, NULL, 0, NULL, NULL);
+    if (n <= 0) {
+        return utf8;
+    }
+    utf8.resize( static_cast<size_t>(n) );
+    WideCharToMultiByte(CP_UTF8, 0, str.data(), len, &utf8[0], n, NULL, NULL);
 
     return utf8;
 }
@@ -456,7 +485,7 @@ getFilesFromDir(tinydir_dir& dir,
         tinydir_file file;
         int status = tinydir_readfile(&dir, &file);
         if ( ( status == 0) && !file.is_dir ) {
-#if (defined(_WIN32) || defined(__WIN32__) || defined(WIN32)) && defined(UNICODE)
+#if (defined(_WIN32) || defined(__WIN32__) || defined(WIN32))
             wstring wfilename(file.name);
             string filename(utf16_to_utf8(wfilename));
 #else
@@ -1298,7 +1327,7 @@ filesListFromPattern_slow(const string& pattern,
     string patternUnPathed = pattern;
     tinydir_dir patternDir;
 
-#if (defined(_WIN32) || defined(__WIN32__) || defined(WIN32)) && defined(UNICODE)
+#if (defined(_WIN32) || defined(__WIN32__) || defined(WIN32))
     wstring patternPath = utf8_to_utf16(removePath(patternUnPathed));
 #else
     string patternPath = removePath(patternUnPathed);
