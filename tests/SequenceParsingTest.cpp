@@ -16,6 +16,7 @@
 
 #if defined(_WIN32)
 #include <direct.h>
+#include <windows.h>
 #else
 #include <sys/stat.h>
 #include <unistd.h>
@@ -664,6 +665,178 @@ testDirectoryListing()
 }
 #endif
 
+// The file system calls of testUtf8DirectoryListing, with UTF-8 names (on Windows, through the wide-character API,
+// as a host passes them to SequenceParsing).
+#if defined(_WIN32)
+static std::wstring
+widen(const std::string& s)
+{
+    std::wstring w;
+
+    if ( s.empty() || ( s.size() > static_cast<size_t>(INT_MAX) ) ) {
+        return w;
+    }
+    const int len = static_cast<int>( s.size() );
+    const int n = MultiByteToWideChar(CP_UTF8, 0, s.data(), len, NULL, 0);
+    if (n > 0) {
+        w.resize( static_cast<size_t>(n) );
+        MultiByteToWideChar(CP_UTF8, 0, s.data(), len, &w[0], n);
+    }
+
+    return w;
+}
+
+static std::string
+narrow(const std::wstring& w)
+{
+    std::string s;
+
+    if ( w.empty() || ( w.size() > static_cast<size_t>(INT_MAX) ) ) {
+        return s;
+    }
+    const int len = static_cast<int>( w.size() );
+    const int n = WideCharToMultiByte(CP_UTF8, 0, w.data(), len, NULL, 0, NULL, NULL);
+    if (n > 0) {
+        s.resize( static_cast<size_t>(n) );
+        WideCharToMultiByte(CP_UTF8, 0, w.data(), len, &s[0], n, NULL, NULL);
+    }
+
+    return s;
+}
+
+// a new directory <temp>\<prefix><pid>.<ticks>.<try>: CreateDirectoryW fails if it exists (another run's, or one
+// left over), and the next name is tried
+static std::string
+makeTempDir(const std::string& prefix)
+{
+    wchar_t tmp[MAX_PATH + 1];
+    const DWORD n = GetTempPathW(MAX_PATH + 1, tmp);
+
+    if ( (n == 0) || (n > MAX_PATH) ) {
+        return std::string();
+    }
+    const std::string base = narrow(tmp) + prefix + std::to_string( static_cast<unsigned long>( GetCurrentProcessId() ) )
+                             + "." + std::to_string( static_cast<unsigned long long>( GetTickCount64() ) ) + ".";
+    for (int i = 0; i < 100; ++i) {
+        const std::string d = base + std::to_string(i);
+        if ( CreateDirectoryW(widen(d).c_str(), NULL) ) {
+            return d;
+        }
+        if (GetLastError() != ERROR_ALREADY_EXISTS) {
+            break;
+        }
+    }
+
+    return std::string();
+}
+
+static bool
+makeDir(const std::string& d)
+{
+    return CreateDirectoryW(widen(d).c_str(), NULL) != 0;
+}
+
+static bool
+makeFile(const std::string& f)
+{
+    FILE* fp = _wfopen(widen(f).c_str(), L"wb");
+
+    if (!fp) {
+        return false;
+    }
+    std::fputs("12345", fp);
+
+    return std::fclose(fp) == 0;
+}
+
+static void
+removeFile(const std::string& f)
+{
+    DeleteFileW(widen(f).c_str());
+}
+
+static void
+removeDir(const std::string& d)
+{
+    RemoveDirectoryW(widen(d).c_str());
+}
+#else
+static std::string
+makeTempDir(const std::string& prefix)
+{
+    std::string tmpl = "/tmp/" + prefix + "XXXXXX";
+    std::vector<char> buf( tmpl.begin(), tmpl.end() );
+
+    buf.push_back('\0');
+    const char* dir = mkdtemp(&buf[0]);
+
+    return dir ? std::string(dir) : std::string();
+}
+
+static bool
+makeDir(const std::string& d)
+{
+    return mkdir(d.c_str(), 0700) == 0;
+}
+
+static bool
+makeFile(const std::string& f)
+{
+    std::ofstream out( f.c_str() );
+
+    out << "12345";
+
+    return bool(out);
+}
+
+static void
+removeFile(const std::string& f)
+{
+    std::remove( f.c_str() );
+}
+
+static void
+removeDir(const std::string& d)
+{
+    rmdir( d.c_str() );
+}
+#endif
+
+static void
+testUtf8DirectoryListing()
+{
+    // a sequence whose directory and file names have non-ASCII characters (UTF-8): it is listed, with UTF-8 names,
+    // and its files' sizes are read (on Windows, both through the wide-character API: the ANSI one, FindFirstFileA,
+    // takes and returns names in the ANSI code page, and found no file of this sequence)
+    const std::string tmp = makeTempDir("SequenceParsingUtf8.");
+
+    CHECK( !tmp.empty() );
+    if ( tmp.empty() ) {
+        return;
+    }
+    const std::string d = tmp + "/s\xc3\xa9quence_\xe6\x97\xa5\xe6\x9c\xac"; // "séquence_日本"
+    CHECK( makeDir(d) );
+    StringList files = numbered("\xc3\xa9t\xc3\xa9_", 1, 3, 4, ".exr"); // "été_0001.exr"...
+    for (size_t i = 0; i < files.size(); ++i) {
+        CHECK( makeFile(d + "/" + files[i]) );
+    }
+    SequenceFromPattern seq;
+    CHECK( filesListFromPattern_slow(d + "/\xc3\xa9t\xc3\xa9_####.exr", &seq) );
+    CHECK_EQ( 3, (int)seq.size() );
+    if (seq.size() == 3) {
+        const std::map<int, std::string>& views = seq.begin()->second;
+        CHECK_EQ( 1, seq.begin()->first );
+        CHECK( !views.empty() && (views.begin()->second == d + "/" + files[0]) );
+    }
+    SequenceFromFiles sizes( FileNameContent(d + "/" + files[0]), true );
+    CHECK_EQ( 5ULL, sizes.getEstimatedTotalSize() );
+    for (size_t i = 0; i < files.size(); ++i) {
+        removeFile(d + "/" + files[i]);
+    }
+    removeDir(d);
+    removeDir(tmp);
+}
+
 int
 main()
 {
@@ -690,6 +863,7 @@ main()
     testMaxPadding();
     testIntLimitsRoundTrip();
     testAllDigitExtension();
+    testUtf8DirectoryListing();
 #if !defined(_WIN32)
     testDirectoryListing();
 #endif
